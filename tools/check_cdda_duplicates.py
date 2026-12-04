@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Find duplicate recipe, item, and monster IDs in CDDA 0.H and 0.I-1. Report only by default.
+"""Find duplicate definition IDs in CDDA 0.H and 0.I-1. Report only by default.
 
-Windows: py check_cdda_duplicates_v7.py "C:\\path\\to\\mod"
+Windows: py check_cdda_duplicates.py "C:\\path\\to\\mod"
 Add --apply to select identical copies automatically and review differences.
 Use --show-json to include entries in a report-only scan.
-Use --kind item, --kind monster, or --kind recipe to limit what is checked.
+Use --kind to limit what is checked (repeat the option for multiple kinds).
 Review shows the number of entries left; final counts exclude one keeper per ID.
+Folders named mainline_mods are always excluded.
 Default output: a timestamped .log in the current working directory.
 Exit codes: 0 = clean, 1 = scan errors, 2 = duplicate IDs left for review.
 This is a local JSON scan, not the game's full copy-from/dependency resolver.
@@ -52,17 +53,65 @@ DECODER = json.JSONDecoder(object_pairs_hook=unique_keys,
                            parse_constant=invalid_number, parse_float=finite_float)
 
 
-def find_files(targets):
-    """Map each JSON file to a fallback scope for folders without modinfo."""
+EXCLUDED_FOLDER = "mainline_mods"
+
+
+def excluded_path(path):
+    return any(part.casefold() == EXCLUDED_FOLDER for part in path.parts)
+
+
+def directory_link(path):
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        # Junctions can redirect a directory walk even when followlinks=False.
+        tag = getattr(path.lstat(), "st_reparse_tag", 0)
+        return tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    return False
+
+
+def find_files(targets, report):
+    """Map eligible JSON files to fallback scopes without entering exclusions."""
     files = {}
+    excluded = set()
+
+    def skip(path):
+        if path not in excluded:
+            excluded.add(path)
+            report(f"[EXCLUDED] {path} (mainline_mods is not scanned)")
+
+    def raise_walk_error(error):
+        raise error
+
+    def walk_json(target):
+        for root, dirs, names in os.walk(target, topdown=True, onerror=raise_walk_error,
+                                        followlinks=False):
+            root = Path(root)
+            allowed = []
+            for name in sorted(dirs):
+                subdir = root / name
+                if name.casefold() == EXCLUDED_FOLDER:
+                    skip(subdir)
+                elif not directory_link(subdir):
+                    allowed.append(name)
+            dirs[:] = allowed
+            for name in sorted(names):
+                path = root / name
+                if path.suffix.lower() == ".json" and not path.is_symlink() and path.is_file():
+                    yield path, target
+
     for raw in targets:
+        if excluded_path(raw.absolute()):
+            skip(raw.absolute())
+            continue
+        target = raw.resolve()
+        if excluded_path(target):
+            skip(target)
+            continue
         if raw.is_symlink():
             raise ValueError(f"not a regular JSON file or directory: {raw}")
-        target = raw.resolve()
         if target.is_dir():
-            candidates = ((path, target) for path in target.rglob("*")
-                          if not path.is_symlink() and path.suffix.lower() == ".json"
-                          and path.is_file())
+            candidates = walk_json(target)
         elif target.is_file() and target.suffix.lower() == ".json":
             candidates = ((target, target.parent),)
         else:
@@ -71,7 +120,7 @@ def find_files(targets):
             current = files.get(path)
             if current is None or len(fallback.parts) < len(current.parts):
                 files[path] = fallback
-    if not files:
+    if not files and not excluded:
         raise ValueError("no JSON files found")
     return files
 
@@ -112,7 +161,19 @@ ITEM_TYPES = frozenset({
     "TOOL_ARMOR", "BOOK", "COMESTIBLE", "ENGINE", "WHEEL", "GUNMOD",
     "MAGAZINE", "BATTERY", "GENERIC", "BIONIC_ITEM",
 })
-KINDS = ("recipe", "item", "monster")
+EXPLICIT_ID_TYPES = {
+    "furniture": "furniture",
+    "terrain": "terrain",
+    "vehicle": "vehicle",
+    "vehicle_part": "vehicle_part",
+    "item_group": "item_group",
+    "requirement": "requirement",
+    "effect_type": "effect_type",
+    "mutation": "mutation",
+    "material": "material",
+    "SPECIES": "species",
+}
+KINDS = ("recipe", "item", "monster", *EXPLICIT_ID_TYPES.values())
 
 
 def definition_kind(obj):
@@ -125,7 +186,7 @@ def definition_kind(obj):
         return "monster"
     if typ in ITEM_TYPES:
         return "item"
-    return None
+    return EXPLICIT_ID_TYPES.get(typ)
 
 
 def definition_ids(obj, kind):
@@ -141,6 +202,10 @@ def definition_ids(obj, kind):
     raw_id = obj.get("id")
     if isinstance(raw_id, str) and raw_id:
         protect = "same-ID copy-from override" if raw_id == parent else None
+        if protect is None and kind == "item_group" and any(
+            key in obj for key in ("copy-from", "extend", "delete")
+        ):
+            protect = "item group inheritance or patch"
         return [(raw_id, protect)]
     if isinstance(raw_id, list) and raw_id and all(isinstance(i, str) and i for i in raw_id):
         return [(identity, "definition has an ID list") for identity in dict.fromkeys(raw_id)]
@@ -149,10 +214,14 @@ def definition_ids(obj, kind):
 
 def scan(targets, report, apply=False, show_json=False, kinds=KINDS):
     try:
-        files = find_files(targets)
+        files = find_files(targets, report)
     except (OSError, ValueError) as exc:
         report(f"[ERROR] {exc}", error=True)
         return 1
+
+    if not files:
+        report("0 JSON files scanned outside mainline_mods. No JSON changed.")
+        return 0
 
     groups = defaultdict(list)
     mod_cache = {}
@@ -221,7 +290,7 @@ def scan(targets, report, apply=False, show_json=False, kinds=KINDS):
                     else:
                         review_diff(baseline, comparable, number, report)
 
-    totals = ", ".join(f"{count} {kind}(s)" for kind, count in seen.items())
+    totals = ", ".join(f"{count} {kind}" for kind, count in seen.items() if count) or "no supported entries"
     report(f"{len(files)} JSON file(s) scanned; {totals}; "
            f"{duplicates} duplicate ID group(s); {possible} possible group(s); "
            f"{unresolved} skipped definition(s); {errors} scan error(s).")
@@ -475,6 +544,8 @@ def removal_plan(collisions, fingerprints, report):
 
 
 def unchanged_bytes(path, fingerprint):
+    if excluded_path(path) or excluded_path(path.resolve()):
+        raise ValueError(f"refusing to read excluded mainline_mods path: {path}")
     if path.is_symlink():
         raise ValueError(f"refusing symbolic link: {path}")
     raw = path.read_bytes()
@@ -612,7 +683,7 @@ def main(argv=None):
 
     with log:
         print(f"Log: {log.name}")
-        print(f"CDDA 0.H / 0.I-1 recipe, item, and monster ID scan | {datetime.now().astimezone().isoformat(timespec='seconds')}", file=log)
+        print(f"CDDA 0.H / 0.I-1 duplicate definition ID scan | {datetime.now().astimezone().isoformat(timespec='seconds')}", file=log)
         for path in args.paths:
             print(f"Target: {path}", file=log)
 
