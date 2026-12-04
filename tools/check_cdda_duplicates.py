@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Report duplicate recipe IDs in CDDA 0.H and 0.I-1 without editing JSON.
+"""Find duplicate recipe IDs in CDDA 0.H and 0.I-1. Report only by default.
 
-Windows: py check_cdda_duplicates.py "C:\\path\\to\\mod"
+Windows: py check_cdda_duplicates_v6.py "C:\\path\\to\\mod"
+Add --apply to select identical copies automatically and review differences.
+Use --show-json to include entries in a report-only scan.
+Review shows the number of entries left; final counts exclude one keeper per ID.
 Default output: a timestamped .log in the current working directory.
-Exit codes: 0 = clean, 1 = scan errors, 2 = duplicate IDs found.
+Exit codes: 0 = clean, 1 = scan errors, 2 = duplicate IDs left for review.
 This is a local JSON scan, not the game's full copy-from/dependency resolver.
 """
 
@@ -11,10 +14,17 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
 from datetime import datetime
+from hashlib import sha256
+from itertools import groupby
 import json
+import difflib
 import math
+import os
 from pathlib import Path
+import re
+import stat
 import sys
 import tempfile
 
@@ -35,6 +45,10 @@ def invalid_number(literal):
 def finite_float(literal):
     value = float(literal)
     return value if math.isfinite(value) else invalid_number(literal)
+
+
+DECODER = json.JSONDecoder(object_pairs_hook=unique_keys,
+                           parse_constant=invalid_number, parse_float=finite_float)
 
 
 def find_files(targets):
@@ -91,7 +105,7 @@ def recipe_id(obj):
     return f"{identity}_{suffix}" if isinstance(suffix, str) else identity
 
 
-def scan(targets, report):
+def scan(targets, report, apply=False, show_json=False):
     try:
         files = find_files(targets)
     except (OSError, ValueError) as exc:
@@ -100,11 +114,14 @@ def scan(targets, report):
 
     groups = defaultdict(list)
     mod_cache = {}
+    fingerprints = {}
     errors = recipes = unresolved = 0
     for path, fallback in sorted(files.items()):
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_keys,
-                              parse_constant=invalid_number, parse_float=finite_float)
+            raw = path.read_bytes()
+            data = DECODER.decode(raw.decode("utf-8-sig").lstrip(" \t\r\n"))
+            if apply or show_json:
+                fingerprints[path] = sha256(raw).digest()
             entries = data if isinstance(data, list) else [data]
             if not all(isinstance(obj, dict) for obj in entries):
                 raise ValueError("expected a JSON object or a list of objects")
@@ -127,9 +144,11 @@ def scan(targets, report):
             groups[(scope, identity)].append((path, index, inherited_variant))
 
     duplicates = possible = 0
+    collisions = []
     for (scope, identity), matches in sorted(groups.items()):
         if len(matches) < 2:
             continue
+        collisions.append((identity, matches))
         if sum(not maybe for _, _, maybe in matches) >= 2:
             label = "DUPLICATE"
             duplicates += 1
@@ -140,11 +159,360 @@ def scan(targets, report):
         for path, index, maybe in matches:
             detail = " (variant may be inherited)" if maybe else ""
             report(f"  {path} (entry {index}){detail}")
+        if show_json and not apply:
+            try:
+                previews = entries_for_group(matches, fingerprints)
+            except (OSError, ValueError) as exc:
+                report(f"[ERROR] Could not preview {identity!r}: {exc}", error=True)
+                errors += 1
+            else:
+                baseline = None
+                for number, (path, index, _) in enumerate(matches, start=1):
+                    entry = previews[path, index]
+                    display_entry(number, path, index, entry, report)
+                    comparable = comparison_text(entry)
+                    if baseline is None:
+                        baseline = comparable
+                    elif comparable == baseline:
+                        report(f"Option {number} is identical to option 1.")
+                    else:
+                        review_diff(baseline, comparable, number, report)
 
     report(f"{len(files)} JSON file(s) scanned; {recipes} recipe(s); "
            f"{duplicates} duplicate ID group(s); {possible} possible group(s); "
            f"{unresolved} skipped recipe(s); {errors} scan error(s).")
-    return 1 if errors else 2 if duplicates or possible else 0
+    if errors:
+        if apply:
+            report("Scan errors must be fixed first. No JSON changed.")
+        return 1
+    if apply and collisions:
+        return apply_collisions(collisions, fingerprints, report)
+    report_entries_left(collisions, report)
+    return 2 if collisions else 0
+
+
+JSON_WHITESPACE = re.compile(r"[ \t\r\n]*")
+
+
+def array_entry_spans(text, start, count):
+    spans = []
+    cursor = start + 1
+    for _ in range(count):
+        left = JSON_WHITESPACE.match(text, cursor).end()
+        _, right = DECODER.raw_decode(text, left)
+        spans.append((left, right))
+        cursor = JSON_WHITESPACE.match(text, right).end() + 1
+    return spans
+
+
+def entries_for_group(matches, fingerprints):
+    """Read exact source text, including formatting and repeated comment keys."""
+    positions = defaultdict(list)
+    for path, index, _ in matches:
+        positions[path].append(index)
+    entries = {}
+    for path, indices in positions.items():
+        text = unchanged_bytes(path, fingerprints[path]).decode("utf-8-sig")
+        start = JSON_WHITESPACE.match(text).end()
+        document, end = DECODER.raw_decode(text, start)
+        spans = (array_entry_spans(text, start, len(document))
+                 if isinstance(document, list) else [(start, end)])
+        for index in indices:
+            left, right = spans[index]
+            entries[path, index] = text[left:right]
+    return entries
+
+
+def display_entry(number, path, index, entry, report):
+    entry = entry.replace("\r\n", "\n").replace("\r", "\n")
+    report(f"\n{number}. {path} (entry {index})\n{entry}\n")
+
+
+def prune_entries(raw, indices):
+    """Remove only selected top-level entries, preserving other text verbatim."""
+    bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+    text = raw.decode("utf-8-sig")
+    document = DECODER.decode(text.lstrip(" \t\r\n"))
+    start = JSON_WHITESPACE.match(text).end()
+    if isinstance(document, dict):
+        if indices != {0}:
+            raise ValueError("invalid entry selection")
+        _, stop = DECODER.raw_decode(text, start)
+        output = text[:start] + "[]" + text[stop:]
+        expected = []
+    else:
+        spans = array_entry_spans(text, start, len(document))
+
+        changes = []
+        for _, run in groupby(enumerate(sorted(indices)), lambda pair: pair[1] - pair[0]):
+            batch = [index for _, index in run]
+            first, last = batch[0], batch[-1]
+            if last + 1 < len(spans):
+                changes.append((spans[first][0], spans[last + 1][0]))
+            elif first:
+                changes.append((spans[first - 1][1], spans[last][1]))
+            else:
+                changes.append((spans[first][0], spans[last][1]))
+        output = text
+        for left, right in reversed(changes):
+            output = output[:left] + output[right:]
+        expected = [obj for index, obj in enumerate(document) if index not in indices]
+
+    if DECODER.decode(output.lstrip(" \t\r\n")) != expected:
+        raise ValueError("unexpected change to a retained entry")
+    return bom + output.encode("utf-8")
+
+
+class ComparisonObject(tuple):
+    pass
+
+
+class ComparisonNumber(str):
+    pass
+
+
+COMPARISON_DECODER = json.JSONDecoder(
+    # Preserve repeated CDDA comment keys, including their relative order.
+    object_pairs_hook=lambda pairs: ComparisonObject(sorted(pairs, key=lambda pair: pair[0])),
+    parse_int=ComparisonNumber, parse_float=ComparisonNumber,
+    parse_constant=invalid_number,
+)
+
+
+def comparison_text(entry):
+    """Normalize object key order and whitespace, not values or array order."""
+    def render(value, depth):
+        indent = "  " * depth
+        nested = indent + "  "
+        if isinstance(value, ComparisonObject):
+            if not value:
+                return "{}"
+            parts = [json.dumps(key, ensure_ascii=False) + ": " + render(item, depth + 1)
+                     for key, item in value]
+            return "{\n" + nested + (",\n" + nested).join(parts) + "\n" + indent + "}"
+        if isinstance(value, list):
+            if not value:
+                return "[]"
+            parts = [render(item, depth + 1) for item in value]
+            return "[\n" + nested + (",\n" + nested).join(parts) + "\n" + indent + "]"
+        if isinstance(value, ComparisonNumber):
+            return str(value)
+        return json.dumps(value, ensure_ascii=False)
+    return render(COMPARISON_DECODER.decode(entry), 0)
+
+
+def review_diff(left, right, number, report):
+    report(f"Changes from option 1 to option {number} (- only in 1, + only in {number}):")
+    for line in difflib.unified_diff(left.split("\n"), right.split("\n"),
+                                    fromfile="option 1", tofile=f"option {number}",
+                                    n=2, lineterm=""):
+        color = ("cyan" if line.startswith(("---", "+++", "@@"))
+                 else "red" if line.startswith("-")
+                 else "green" if line.startswith("+") else None)
+        report(line, color=color)
+
+
+def console_colors(mode, stream):
+    if mode == "never":
+        return False
+    if mode == "auto" and (not stream.isatty() or "NO_COLOR" in os.environ):
+        return False
+    if os.name != "nt" or not stream.isatty():
+        return True
+    # Modern Windows CMD/PowerShell need the console VT flag for ANSI colors.
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_mode = kernel.GetConsoleMode
+        get_mode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        get_mode.restype = wintypes.BOOL
+        set_mode = kernel.SetConsoleMode
+        set_mode.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        set_mode.restype = wintypes.BOOL
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        current = wintypes.DWORD()
+        if get_mode(handle, ctypes.byref(current)):
+            return bool(set_mode(handle, current.value | 0x0004)) or mode == "always"
+    except (OSError, ValueError):
+        pass
+    return mode == "always"
+
+
+def report_entries_left(collisions, report, removed=0):
+    confirmed = possible = 0
+    for _, matches in collisions:
+        certain = max(0, sum(not maybe for _, _, maybe in matches) - 1)
+        confirmed += certain
+        possible += len(matches) - 1 - certain
+    report(f"Duplicate entries left: {confirmed - removed} confirmed, {possible} possible "
+           "(not counting one keeper per ID).")
+
+
+def removal_plan(collisions, fingerprints, report):
+    removals = defaultdict(set)
+    selected = set()
+    remaining = 0
+    reviews = []
+    for identity, matches in collisions:
+        if any(maybe for _, _, maybe in matches):
+            report(f"[SKIPPED] {identity!r}: possible inherited variant; review manually.")
+            remaining += 1
+            continue
+        previews = entries_for_group(matches, fingerprints)
+        copies = {}
+        originals = []
+        for path, index, inherited in matches:
+            comparable = comparison_text(previews[path, index])
+            if comparable in copies:
+                keep_path, keep_index = copies[comparable]
+                removals[path].add(index)
+                selected.update((path, keep_path))
+                report(f"[AUTO] Identical {identity!r}: plan to remove {path} (entry {index}); "
+                       f"matching copy: {keep_path} (entry {keep_index}).")
+            else:
+                copies[comparable] = (path, index)
+                originals.append((path, index, inherited))
+        if len(originals) > 1:
+            reviews.append((identity, originals))
+
+    pending = sum(len(originals) for _, originals in reviews)
+    if not pending:
+        report("Entries left to review: 0.")
+    for group_number, (identity, originals) in enumerate(reviews, start=1):
+        previews = entries_for_group(originals, fingerprints)
+        options = [(path, index, maybe, comparison_text(previews[path, index]))
+                   for path, index, maybe in originals]
+        report(f"Choose which definition of {identity!r} to keep:")
+        baseline = options[0][3]
+        for number, (path, index, _, comparable) in enumerate(options, start=1):
+            display_entry(number, path, index, previews[path, index], report)
+            if number > 1:
+                review_diff(baseline, comparable, number, report)
+        report(f"Entries left to review: {pending} (including this group). "
+               f"Group {group_number}/{len(reviews)}.")
+        while True:
+            answer = input("Number to keep, V <number> to view, Enter to skip, Q to cancel: ").strip().lower()
+            if answer == "q":
+                return None, None, remaining
+            if answer in ("", "s", "skip"):
+                report(f"[SKIPPED] {identity!r}: leaving the differing definitions in place.")
+                remaining += 1
+                break
+            view = answer.startswith("v ")
+            choice = answer[2:].strip() if view else answer
+            if not choice.isascii() or not choice.isdigit() or len(choice) > len(str(len(originals))):
+                report("Enter a listed number, V <number>, Enter, or Q.")
+                continue
+            number = int(choice)
+            if not 1 <= number <= len(originals):
+                report("Enter a listed number.")
+                continue
+            keep_path, keep_index, _, comparable = options[number - 1]
+            if view:
+                display_entry(number, keep_path, keep_index,
+                              previews[keep_path, keep_index], report)
+                if number > 1:
+                    review_diff(baseline, comparable, number, report)
+                continue
+            report(f"[KEEP] {keep_path} (entry {keep_index})")
+            for position, (path, index, _, _) in enumerate(options, start=1):
+                selected.add(path)
+                if position != number:
+                    removals[path].add(index)
+                    report(f"[PLAN REMOVE] {path} (entry {index})")
+            break
+        pending -= len(originals)
+    if reviews:
+        report("Entries left to review: 0 in this run. Skipped groups are still in the files.")
+    return removals, selected, remaining
+
+
+def unchanged_bytes(path, fingerprint):
+    if path.is_symlink():
+        raise ValueError(f"refusing symbolic link: {path}")
+    raw = path.read_bytes()
+    if sha256(raw).digest() != fingerprint:
+        raise ValueError(f"file changed since the scan: {path}")
+    return raw
+
+
+def write_removals(removals, selected, fingerprints, report):
+    with ExitStack() as cleanup:
+        staged = {}
+        for path, indices in sorted(removals.items()):
+            original = unchanged_bytes(path, fingerprints[path])
+            backup = path.with_name(path.name + ".duplicates.bak")
+            if backup.exists() or backup.is_symlink():
+                raise ValueError(f"backup already exists: {backup}")
+            replacement = prune_entries(original, indices)
+            tmp = tempfile.NamedTemporaryFile(mode="wb", prefix=".cdda-dedupe-",
+                                              suffix=".tmp", dir=path.parent, delete=False)
+            with tmp:
+                staged_path = Path(tmp.name)
+                cleanup.callback(staged_path.unlink, missing_ok=True)
+                tmp.write(replacement)
+            staged_path.chmod(stat.S_IMODE(path.stat().st_mode))
+            staged[path] = (staged_path, backup)
+
+        # Confirm the kept definitions still exist before making any backups or edits.
+        for path in sorted(selected):
+            unchanged_bytes(path, fingerprints[path])
+
+        # Write every backup before changing any JSON. Never replace an older backup.
+        for path, (_, backup) in staged.items():
+            original = unchanged_bytes(path, fingerprints[path])
+            with backup.open("xb") as stream:
+                stream.write(original)
+            report(f"[BACKUP] {backup}")
+
+        for path, (staged_path, _) in staged.items():
+            unchanged_bytes(path, fingerprints[path])
+            os.replace(staged_path, path)
+            report(f"[REMOVED] {len(removals[path])} recipe definition(s) from {path}")
+
+
+def apply_collisions(collisions, fingerprints, report):
+    try:
+        removals, selected, remaining = removal_plan(collisions, fingerprints, report)
+        if removals is None:
+            report("Cancelled. No JSON changed.")
+            report_entries_left(collisions, report)
+            return 2
+        if not removals:
+            report("No deletions selected. No JSON changed.")
+            report_entries_left(collisions, report)
+            return 2 if remaining else 0
+        count = sum(map(len, removals.values()))
+        prompt = f"Remove {count} definition(s) from {len(removals)} file(s)? [y/n] "
+        while True:
+            answer = input(prompt)
+            if answer in ("y", "n"):
+                break
+            report("Type y to proceed or n to cancel.")
+        if answer == "n":
+            report("Cancelled. No JSON changed.")
+            report_entries_left(collisions, report)
+            return 2
+    except (EOFError, KeyboardInterrupt):
+        report("Cancelled. No JSON changed.")
+        report_entries_left(collisions, report)
+        return 2
+    except (OSError, ValueError) as exc:
+        report(f"[ERROR] {exc}. No JSON changed.", error=True)
+        return 1
+
+    try:
+        write_removals(removals, selected, fingerprints, report)
+    except (OSError, ValueError, KeyboardInterrupt) as exc:
+        report(f"[ERROR] Removal could not finish: {exc}. See [REMOVED] and [BACKUP] above. "
+               "Run a fresh scan to count what is left.", error=True)
+        return 1
+    report(f"Removed {count} duplicate recipe definition(s). {remaining} group(s) left for review.")
+    report_entries_left(collisions, report, removed=count)
+    return 2 if remaining else 0
 
 
 def open_log(path):
@@ -164,16 +532,31 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", type=Path, nargs="+", help="JSON files or folders to scan recursively")
+    parser.add_argument("--apply", action="store_true", help="select identical copies automatically, review differences and back up before editing")
+    parser.add_argument("--show-json", action="store_true", help="show full entries in a report-only scan; automatic with --apply")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                        help="color diff in the console (default: auto)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--log", type=Path, metavar="FILE.log", help="use this new log file")
     group.add_argument("--no-log", action="store_true", help="show results without creating a log")
     args = parser.parse_args(argv)
 
-    def console(message, error=False):
-        print(message, file=sys.stderr if error else sys.stdout)
+    use_color = console_colors(args.color, sys.stdout)
+    ansi = {"red": "31", "green": "32", "cyan": "36"}
+
+    def console(message, error=False, color=None):
+        stream = sys.stderr if error else sys.stdout
+        if use_color and color:
+            message = f"\x1b[{ansi[color]}m{message}\x1b[0m"
+        # Log keeps the original characters even in older Windows consoles.
+        try:
+            print(message, file=stream)
+        except UnicodeEncodeError:
+            encoding = stream.encoding or "ascii"
+            print(message.encode(encoding, errors="backslashreplace").decode(encoding), file=stream)
 
     if args.no_log:
-        return scan(args.paths, console)
+        return scan(args.paths, console, args.apply, args.show_json)
     try:
         log = open_log(args.log)
     except (OSError, ValueError) as exc:
@@ -186,11 +569,11 @@ def main(argv=None):
         for path in args.paths:
             print(f"Target: {path}", file=log)
 
-        def report(message, error=False):
+        def report(message, error=False, color=None):
             print(message, file=log)
-            console(message, error=error)
+            console(message, error=error, color=color)
 
-        code = scan(args.paths, report)
+        code = scan(args.paths, report, args.apply, args.show_json)
         print(f"Exit code: {code}", file=log)
         return code
 
