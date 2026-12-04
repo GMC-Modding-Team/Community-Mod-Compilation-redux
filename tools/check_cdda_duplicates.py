@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Find duplicate recipe IDs in CDDA 0.H and 0.I-1. Report only by default.
+"""Find duplicate recipe, item, and monster IDs in CDDA 0.H and 0.I-1. Report only by default.
 
-Windows: py check_cdda_duplicates_v6.py "C:\\path\\to\\mod"
+Windows: py check_cdda_duplicates_v7.py "C:\\path\\to\\mod"
 Add --apply to select identical copies automatically and review differences.
 Use --show-json to include entries in a report-only scan.
+Use --kind item, --kind monster, or --kind recipe to limit what is checked.
 Review shows the number of entries left; final counts exclude one keeper per ID.
 Default output: a timestamped .log in the current working directory.
 Exit codes: 0 = clean, 1 = scan errors, 2 = duplicate IDs left for review.
@@ -105,7 +106,48 @@ def recipe_id(obj):
     return f"{identity}_{suffix}" if isinstance(suffix, str) else identity
 
 
-def scan(targets, report, apply=False, show_json=False):
+# 0.H registers separate item loaders; 0.I-1 also supports unified ITEM.
+ITEM_TYPES = frozenset({
+    "ITEM", "AMMO", "GUN", "ARMOR", "PET_ARMOR", "TOOL", "TOOLMOD",
+    "TOOL_ARMOR", "BOOK", "COMESTIBLE", "ENGINE", "WHEEL", "GUNMOD",
+    "MAGAZINE", "BATTERY", "GENERIC", "BIONIC_ITEM",
+})
+KINDS = ("recipe", "item", "monster")
+
+
+def definition_kind(obj):
+    typ = obj.get("type")
+    if not isinstance(typ, str) or isinstance(obj.get("abstract"), str):
+        return None
+    if typ == "recipe":
+        return "recipe"
+    if typ == "MONSTER":
+        return "monster"
+    if typ in ITEM_TYPES:
+        return "item"
+    return None
+
+
+def definition_ids(obj, kind):
+    """Return IDs with a reason not to remove a candidate when applicable."""
+    parent = obj.get("copy-from")
+    if kind == "recipe":
+        identity = recipe_id(obj)
+        if identity is None:
+            return []
+        inherited = isinstance(parent, str) and "variant" not in obj
+        return [(identity, "variant may be inherited" if inherited else None)]
+
+    raw_id = obj.get("id")
+    if isinstance(raw_id, str) and raw_id:
+        protect = "same-ID copy-from override" if raw_id == parent else None
+        return [(raw_id, protect)]
+    if isinstance(raw_id, list) and raw_id and all(isinstance(i, str) and i for i in raw_id):
+        return [(identity, "definition has an ID list") for identity in dict.fromkeys(raw_id)]
+    return []
+
+
+def scan(targets, report, apply=False, show_json=False, kinds=KINDS):
     try:
         files = find_files(targets)
     except (OSError, ValueError) as exc:
@@ -115,7 +157,8 @@ def scan(targets, report, apply=False, show_json=False):
     groups = defaultdict(list)
     mod_cache = {}
     fingerprints = {}
-    errors = recipes = unresolved = 0
+    errors = unresolved = 0
+    seen = dict.fromkeys(kinds, 0)
     for path, fallback in sorted(files.items()):
         try:
             raw = path.read_bytes()
@@ -131,39 +174,39 @@ def scan(targets, report, apply=False, show_json=False):
             errors += 1
             continue
         for index, obj in enumerate(entries):
-            if obj.get("type") != "recipe" or isinstance(obj.get("abstract"), str):
+            kind = definition_kind(obj)
+            if kind not in seen:
                 continue
-            recipes += 1
-            identity = recipe_id(obj)
-            if identity is None:
+            seen[kind] += 1
+            ids = definition_ids(obj, kind)
+            if not ids:
                 unresolved += 1
-                report(f"[SKIPPED] {path} (entry {index}): no usable local recipe ID")
-                continue
-            # An omitted variant may be inherited. Report such matches as possible.
-            inherited_variant = isinstance(obj.get("copy-from"), str) and "variant" not in obj
-            groups[(scope, identity)].append((path, index, inherited_variant))
+                report(f"[SKIPPED] {path} (entry {index}): no usable local {kind} ID")
+            for identity, protection in ids:
+                groups[(scope, kind, identity)].append((path, index, protection))
 
     duplicates = possible = 0
     collisions = []
-    for (scope, identity), matches in sorted(groups.items()):
+    for (scope, kind, identity), matches in sorted(groups.items()):
         if len(matches) < 2:
             continue
-        collisions.append((identity, matches))
-        if sum(not maybe for _, _, maybe in matches) >= 2:
-            label = "DUPLICATE"
-            duplicates += 1
-        else:
+        label_id = f"{kind} ID {identity!r}"
+        collisions.append((label_id, matches))
+        if any(protection for _, _, protection in matches):
             label = "POSSIBLE DUPLICATE"
             possible += 1
-        report(f"[{label}] recipe ID {identity!r} in {scope}")
+        else:
+            label = "DUPLICATE"
+            duplicates += 1
+        report(f"[{label}] {label_id} in {scope}")
         for path, index, maybe in matches:
-            detail = " (variant may be inherited)" if maybe else ""
+            detail = f" ({maybe}; not removed by this tool)" if maybe else ""
             report(f"  {path} (entry {index}){detail}")
         if show_json and not apply:
             try:
                 previews = entries_for_group(matches, fingerprints)
             except (OSError, ValueError) as exc:
-                report(f"[ERROR] Could not preview {identity!r}: {exc}", error=True)
+                report(f"[ERROR] Could not preview {label_id}: {exc}", error=True)
                 errors += 1
             else:
                 baseline = None
@@ -178,9 +221,10 @@ def scan(targets, report, apply=False, show_json=False):
                     else:
                         review_diff(baseline, comparable, number, report)
 
-    report(f"{len(files)} JSON file(s) scanned; {recipes} recipe(s); "
+    totals = ", ".join(f"{count} {kind}(s)" for kind, count in seen.items())
+    report(f"{len(files)} JSON file(s) scanned; {totals}; "
            f"{duplicates} duplicate ID group(s); {possible} possible group(s); "
-           f"{unresolved} skipped recipe(s); {errors} scan error(s).")
+           f"{unresolved} skipped definition(s); {errors} scan error(s).")
     if errors:
         if apply:
             report("Scan errors must be fixed first. No JSON changed.")
@@ -344,7 +388,7 @@ def console_colors(mode, stream):
 def report_entries_left(collisions, report, removed=0):
     confirmed = possible = 0
     for _, matches in collisions:
-        certain = max(0, sum(not maybe for _, _, maybe in matches) - 1)
+        certain = 0 if any(note for _, _, note in matches) else len(matches) - 1
         confirmed += certain
         possible += len(matches) - 1 - certain
     report(f"Duplicate entries left: {confirmed - removed} confirmed, {possible} possible "
@@ -358,7 +402,7 @@ def removal_plan(collisions, fingerprints, report):
     reviews = []
     for identity, matches in collisions:
         if any(maybe for _, _, maybe in matches):
-            report(f"[SKIPPED] {identity!r}: possible inherited variant; review manually.")
+            report(f"[SKIPPED] {identity}: includes a protected entry; review manually.")
             remaining += 1
             continue
         previews = entries_for_group(matches, fingerprints)
@@ -370,7 +414,7 @@ def removal_plan(collisions, fingerprints, report):
                 keep_path, keep_index = copies[comparable]
                 removals[path].add(index)
                 selected.update((path, keep_path))
-                report(f"[AUTO] Identical {identity!r}: plan to remove {path} (entry {index}); "
+                report(f"[AUTO] Identical {identity}: plan to remove {path} (entry {index}); "
                        f"matching copy: {keep_path} (entry {keep_index}).")
             else:
                 copies[comparable] = (path, index)
@@ -385,7 +429,7 @@ def removal_plan(collisions, fingerprints, report):
         previews = entries_for_group(originals, fingerprints)
         options = [(path, index, maybe, comparison_text(previews[path, index]))
                    for path, index, maybe in originals]
-        report(f"Choose which definition of {identity!r} to keep:")
+        report(f"Choose which definition of {identity} to keep:")
         baseline = options[0][3]
         for number, (path, index, _, comparable) in enumerate(options, start=1):
             display_entry(number, path, index, previews[path, index], report)
@@ -398,7 +442,7 @@ def removal_plan(collisions, fingerprints, report):
             if answer == "q":
                 return None, None, remaining
             if answer in ("", "s", "skip"):
-                report(f"[SKIPPED] {identity!r}: leaving the differing definitions in place.")
+                report(f"[SKIPPED] {identity}: leaving the differing definitions in place.")
                 remaining += 1
                 break
             view = answer.startswith("v ")
@@ -510,7 +554,7 @@ def apply_collisions(collisions, fingerprints, report):
         report(f"[ERROR] Removal could not finish: {exc}. See [REMOVED] and [BACKUP] above. "
                "Run a fresh scan to count what is left.", error=True)
         return 1
-    report(f"Removed {count} duplicate recipe definition(s). {remaining} group(s) left for review.")
+    report(f"Removed {count} duplicate definition(s). {remaining} group(s) left for review.")
     report_entries_left(collisions, report, removed=count)
     return 2 if remaining else 0
 
@@ -532,6 +576,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", type=Path, nargs="+", help="JSON files or folders to scan recursively")
+    parser.add_argument("--kind", choices=KINDS, action="append",
+                        help="check only this kind; repeat for more than one (default: all)")
     parser.add_argument("--apply", action="store_true", help="select identical copies automatically, review differences and back up before editing")
     parser.add_argument("--show-json", action="store_true", help="show full entries in a report-only scan; automatic with --apply")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
@@ -541,6 +587,7 @@ def main(argv=None):
     group.add_argument("--no-log", action="store_true", help="show results without creating a log")
     args = parser.parse_args(argv)
 
+    kinds = tuple(k for k in KINDS if not args.kind or k in args.kind)
     use_color = console_colors(args.color, sys.stdout)
     ansi = {"red": "31", "green": "32", "cyan": "36"}
 
@@ -556,7 +603,7 @@ def main(argv=None):
             print(message.encode(encoding, errors="backslashreplace").decode(encoding), file=stream)
 
     if args.no_log:
-        return scan(args.paths, console, args.apply, args.show_json)
+        return scan(args.paths, console, args.apply, args.show_json, kinds)
     try:
         log = open_log(args.log)
     except (OSError, ValueError) as exc:
@@ -565,7 +612,7 @@ def main(argv=None):
 
     with log:
         print(f"Log: {log.name}")
-        print(f"CDDA 0.H / 0.I-1 recipe ID scan | {datetime.now().astimezone().isoformat(timespec='seconds')}", file=log)
+        print(f"CDDA 0.H / 0.I-1 recipe, item, and monster ID scan | {datetime.now().astimezone().isoformat(timespec='seconds')}", file=log)
         for path in args.paths:
             print(f"Target: {path}", file=log)
 
@@ -573,7 +620,7 @@ def main(argv=None):
             print(message, file=log)
             console(message, error=error, color=color)
 
-        code = scan(args.paths, report, args.apply, args.show_json)
+        code = scan(args.paths, report, args.apply, args.show_json, kinds)
         print(f"Exit code: {code}", file=log)
         return code
 
