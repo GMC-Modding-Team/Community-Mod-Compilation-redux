@@ -450,7 +450,8 @@ def console_colors(mode, stream):
         if get_mode(handle, ctypes.byref(current)):
             return bool(set_mode(handle, current.value | 0x0004)) or mode == "always"
     except (OSError, ValueError):
-        pass
+        # If console setup fails, use colour only when forced.
+        return mode == "always"
     return mode == "always"
 
 
