@@ -51,12 +51,17 @@ import argparse
 import copy
 import difflib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import stat
 import tempfile
+import traceback
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -468,15 +473,26 @@ def unique_object(pairs: list[tuple[str, Any]]) -> dict:
 def load_json(text: str) -> Any:
     def invalid_constant(value):
         raise MigrationError(f"non-finite JSON number {value}")
-    return json.loads(text, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    def finite_float(literal: str) -> float:
+        value = float(literal)
+        if not math.isfinite(value):
+            return invalid_constant(literal)
+        return value
+
+    return json.loads(text, object_pairs_hook=unique_object,
+                      parse_constant=invalid_constant, parse_float=finite_float)
 
 
 def collect_files(paths: list[str]) -> list[Path]:
     files = set()
     for raw in paths:
-        path = Path(raw).resolve()
+        path = Path(raw)
+        if path.is_symlink():
+            raise MigrationError(f"not a regular JSON file or directory: {raw}")
+        path = path.resolve()
         if path.is_dir():
-            files.update(p.resolve() for p in path.rglob("*") if p.is_file() and p.suffix.lower() == ".json")
+            files.update(p for p in path.rglob("*")
+                         if not p.is_symlink() and p.is_file() and p.suffix.lower() == ".json")
         elif path.is_file() and path.suffix.lower() == ".json":
             files.add(path)
         else:
@@ -488,63 +504,40 @@ def collect_files(paths: list[str]) -> list[Path]:
 
 def mod_source_root(path: Path) -> Path:
     """Return the nearest directory containing modinfo.json for *path*."""
-    for parent in (path.parent, *path.parents):
+    for parent in path.parents:
         if (parent / "modinfo.json").is_file():
             return parent
     return path.parent
 
 
-def dedupe_recipe_records(records: list[dict[str, Any]]) -> list[str]:
-    """Remove duplicate recipe results from the same mod source.
-
-    CDDA requires one definition for a recipe result within a source.  Mods
-    sometimes split recipes across files and accidentally repeat an entry.
-    Keep the definition from a ``full_set`` file when present (that is the
-    canonical layout used by Permian World), otherwise keep the deterministic
-    lexicographically last path.  Only list entries are removed; JSON files
-    and standalone objects are never deleted.
-    """
-    grouped: dict[tuple[Path, str], list[tuple[dict[str, Any], dict[str, Any], int]]] = {}
+def flag_duplicate_recipes(records: list[dict[str, Any]]) -> None:
+    """Report ambiguous recipe identities without deleting authored data."""
+    grouped: dict[tuple[Path, str], list[tuple[dict[str, Any], int]]] = {}
     for record in records:
         data = record["migrated"]
         entries = data if isinstance(data, list) else [data]
+        source = mod_source_root(record["path"])
         for index, obj in enumerate(entries):
-            if not isinstance(obj, dict) or obj.get("type") != "recipe":
+            if not isinstance(obj, dict) or obj.get("type") != "recipe" or "abstract" in obj:
                 continue
+            # 0.I-1 recipe::load appends variant, then an explicit id_suffix.
             result = obj.get("result")
-            if isinstance(result, str) and result:
-                key = (mod_source_root(record["path"]), result)
-                grouped.setdefault(key, []).append((record, obj, index))
-
-    messages: list[str] = []
-    for (source, result), candidates in grouped.items():
-        if len(candidates) < 2:
-            continue
-
-        def preference(candidate: tuple[dict[str, Any], dict[str, Any], int]) -> tuple[int, str, int]:
-            record, _obj, index = candidate
-            path = record["path"]
-            text = str(path).lower()
-            return (1 if "full_set" in text else 0, text, -index)
-
-        winner = max(candidates, key=preference)
-        winner_record, _winner_obj, _winner_index = winner
-        for loser_record, loser_obj, _loser_index in candidates:
-            if loser_record is winner_record and loser_obj is winner[1]:
+            if not isinstance(result, str) or not result:
+                result = obj.get("id") if obj.get("result_eocs") else None
+            variant, suffix = obj.get("variant", ""), obj.get("id_suffix")
+            if not isinstance(result, str) or not result or not isinstance(variant, str):
                 continue
-            loser_data = loser_record["migrated"]
-            if not isinstance(loser_data, list):
-                # A standalone recipe object cannot be removed without
-                # deleting its file; leave it intact and flag it for review.
-                loser_record["warnings"].append(
-                    f"duplicate recipe result {result!r} also defined by {winner_record['path']}"
+            identity = f"{result}_{variant}" if variant else result
+            if isinstance(suffix, str):
+                identity += f"_{suffix}"
+            grouped.setdefault((source, identity), []).append((record, index))
+
+    for (_, identity), candidates in grouped.items():
+        if len(candidates) > 1:
+            for record, index in candidates:
+                record["warnings"].append(
+                    f"entry {index}: duplicate recipe ID {identity!r}; definitions preserved for review"
                 )
-                continue
-            loser_data[:] = [entry for entry in loser_data if entry is not loser_obj]
-            messages.append(
-                f"{source}: kept {result!r} from {winner_record['path']} and removed the duplicate from {loser_record['path']}"
-            )
-    return messages
 
 
 def write_atomic(path: Path, text: str, original: bytes, backup: bool, formatter: Path | None) -> None:
@@ -559,9 +552,9 @@ def write_atomic(path: Path, text: str, original: bytes, backup: bool, formatter
             # CDDA's formatter returns 1 when it reformats a valid file.
             if proc.returncode not in (0, 1):
                 raise MigrationError(f"formatter failed ({proc.returncode}): {proc.stderr.strip()}")
-            if load_json(temp.read_text(encoding="utf-8-sig")) != load_json(text):
-                raise MigrationError("formatter changed JSON values")
             formatted = load_json(temp.read_text(encoding="utf-8-sig"))
+            if json.dumps(formatted, sort_keys=True) != json.dumps(load_json(text), sort_keys=True):
+                raise MigrationError("formatter changed JSON values")
             entries = formatted if isinstance(formatted, list) else [formatted]
             for obj in entries:
                 if "type" in obj and "subtypes" in obj:
@@ -573,19 +566,97 @@ def write_atomic(path: Path, text: str, original: bytes, backup: bool, formatter
         if backup:
             with path.with_name(path.name + ".bak").open("xb") as stream:
                 stream.write(original)
+        temp.chmod(stat.S_IMODE(path.stat().st_mode))
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 
 
+# Kept inline so each updater can still be run on its own.
+class _LogTee:
+    def __init__(self, console, log):
+        self.console = console
+        self.log = log
+
+    def write(self, text):
+        self.log.write(text)
+        return self.console.write(text)
+
+    def flush(self):
+        self.log.flush()
+        self.console.flush()
+
+
+def _log_only(message):
+    if isinstance(sys.stdout, _LogTee):
+        print(message, file=sys.stdout.log)
+
+
+def _add_log_options(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--log", type=Path, metavar="FILE.log",
+                       help="write to this new log instead of the default timestamped log")
+    group.add_argument("--no-log", action="store_true",
+                       help="do not create a log (write nothing during a dry run)")
+
+
+def _run_logged(args, run):
+    if args.no_log:
+        return run()
+
+    try:
+        if args.log is not None:
+            path = args.log.absolute()
+            if path.suffix.lower() != ".log":
+                raise ValueError("--log needs a .log filename")
+            # Exclusive creation protects existing files and refuses symlinks.
+            log = path.open("x", encoding="utf-8", errors="backslashreplace", buffering=1)
+        else:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            log = tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", errors="backslashreplace", buffering=1,
+                prefix=f"{Path(__file__).stem}-{stamp}-", suffix=".log",
+                dir=Path.cwd(), delete=False,
+            )
+            path = Path(log.name)
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] Could not create run log: {exc}", file=sys.stderr)
+        return 1
+
+    with log:
+        print(f"Log: {path}")
+        print(f"Started: {datetime.now().astimezone().isoformat(timespec='seconds')}", file=log)
+        print(f"Mode: {'DRY RUN (no JSON or backups written)' if args.dry_run else 'UPDATE'}", file=log)
+        print(f"Working directory: {Path.cwd()}", file=log)
+        for target in args.paths:
+            print(f"Target: {target}", file=log)
+        with redirect_stdout(_LogTee(sys.stdout, log)), redirect_stderr(_LogTee(sys.stderr, log)):
+            try:
+                code = run()
+            except SystemExit as exc:
+                print(f"Exit code: {exc.code}", file=log)
+                raise
+            except BaseException:
+                traceback.print_exc(file=log)
+                raise
+            else:
+                print(f"Exit code: {code}", file=log)
+                return code
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", nargs="+", metavar="PATH", help="JSON files or directories (recursive)")
-    parser.add_argument("--dry-run", action="store_true", help="preview without writing any files")
+    parser.add_argument("--dry-run", action="store_true", help="preview without changing JSON or writing backups")
     parser.add_argument("--diff", action="store_true", help="print a unified diff for each changed file")
     parser.add_argument("--backup", action="store_true", help="save original bytes to FILE.json.bak")
     parser.add_argument("--formatter", type=Path, help="optional CDDA json_formatter executable")
+    _add_log_options(parser)
     args = parser.parse_args(argv)
+    return _run_logged(args, lambda: _run(args))
+
+
+def _run(args: argparse.Namespace) -> int:
     try:
         files = collect_files(args.paths)
         formatter = args.formatter.resolve() if args.formatter else None
@@ -594,7 +665,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
-    changed = errors = reviews = 0
+    changed = unchanged = errors = reviews = 0
     records: list[dict[str, Any]] = []
     for path in files:
         try:
@@ -614,8 +685,7 @@ def main(argv: list[str] | None = None) -> int:
             errors += 1
             print(f"[ERROR] {path}: {exc}", file=sys.stderr)
 
-    for message in dedupe_recipe_records(records):
-        print(f"[DEDUPED] {message}")
+    flag_duplicate_recipes(records)
 
     for record in records:
         path = record["path"]
@@ -629,6 +699,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[REVIEW] {path}: {warning}")
         # Dictionary equality ignores field order; include ordering-only changes.
         if json.dumps(migrated, ensure_ascii=False) == json.dumps(data, ensure_ascii=False):
+            unchanged += 1
+            _log_only(f"[UNCHANGED] {path}")
             continue
         after = json.dumps(migrated, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         if args.diff:
@@ -643,7 +715,7 @@ def main(argv: list[str] | None = None) -> int:
             errors += 1
             print(f"[ERROR] {path}: {exc}", file=sys.stderr)
     action = "would change" if args.dry_run else "changed"
-    print(f"I-1: {len(files)} files checked; {changed} {action}; {reviews} review notes; {errors} errors.")
+    print(f"I-1: {len(files)} files checked; {changed} {action}; {unchanged} unchanged; {reviews} review notes; {errors} errors.")
     return 1 if errors else 2 if reviews else 0
 
 
