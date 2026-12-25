@@ -73,6 +73,11 @@ import json
 import math
 import subprocess
 import sys
+import stat
+import tempfile
+import traceback
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Iterable
 
@@ -3474,21 +3479,55 @@ def _json_validation_error(content):
             return first_error
 
 
+def _replace_validated(path, text, original, formatter=None):
+    """Do not touch the source until the staged UTF-8 output is ready."""
+    path = Path(path).resolve()
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.stem}.legacy-", suffix=".json", dir=path.parent)
+    stage = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            stream.write(text)
+        if formatter is not None:
+            result = subprocess.run([str(formatter), str(stage)], capture_output=True, text=True, timeout=120)
+            if result.returncode not in (0, 1):
+                raise ValueError(f"formatter failed ({result.returncode}): {result.stderr.strip()}")
+            before = json.loads(_strip_json_comments(text.lstrip("\ufeff")))
+            after = json.loads(_strip_json_comments(stage.read_text(encoding="utf-8-sig")))
+            if json.dumps(before, sort_keys=True) != json.dumps(after, sort_keys=True):
+                raise ValueError("formatter changed JSON values")
+        if path.read_bytes() != original:
+            raise ValueError("file changed during migration; refusing to overwrite")
+        stage.chmod(stat.S_IMODE(path.stat().st_mode))
+        os.replace(stage, path)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
 def process_file(filepath, dry_run=False):
     """
     Process a single JSON file.
     Returns one of: 'updated', 'unchanged', 'error'
     """
     try:
-        with open(filepath, 'r', encoding='utf-8') as fh:
-            original = fh.read()
-    except Exception as exc:
+        path = Path(filepath)
+        original_bytes = path.read_bytes()
+        has_bom = original_bytes.startswith(b"\xef\xbb\xbf")
+        raw = original_bytes.decode("utf-8-sig")
+        crlf = "\r\n" in raw and "\n" not in raw.replace("\r\n", "")
+        original = raw.replace("\r\n", "\n").replace("\r", "\n")
+    except (OSError, ValueError) as exc:
         print(f"  [ERROR] Could not read {filepath}: {exc}", file=sys.stderr)
+        return 'error'
+
+    input_error = _json_validation_error(original)
+    if input_error is not None:
+        print(f"  [ERROR] Invalid JSON in {filepath}: {input_error}", file=sys.stderr)
         return 'error'
 
     updated = update_json_content(original)
 
     if updated == original:
+        _log_only(f"[UNCHANGED] {filepath}")
         return 'unchanged'
 
     validation_error = _json_validation_error(updated)
@@ -3506,11 +3545,11 @@ def process_file(filepath, dry_run=False):
         return 'updated'
 
     try:
-        with open(filepath, 'w', encoding='utf-8') as fh:
-            fh.write(updated)
+        output = updated.replace("\n", "\r\n") if crlf else updated
+        _replace_validated(path, ("\ufeff" if has_bom else "") + output, original_bytes)
         print(f"  [UPDATED] {filepath}")
         return 'updated'
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         print(f"  [ERROR] Could not write {filepath}: {exc}", file=sys.stderr)
         return 'error'
 
@@ -3522,20 +3561,27 @@ def process_path(path, dry_run=False):
     """
     if os.path.isfile(path):
         if not path.lower().endswith('.json'):
-            print(f"  [SKIP] Not a JSON file: {path}", file=sys.stderr)
-            return
-        process_file(path, dry_run=dry_run)
+            print(f"  [ERROR] Not a JSON file: {path}", file=sys.stderr)
+            return 1
+        return int(process_file(path, dry_run=dry_run) == 'error')
 
     elif os.path.isdir(path):
         counts = {'updated': 0, 'unchanged': 0, 'error': 0, 'total': 0}
 
-        for root, dirs, files in os.walk(path):
+        def walk_error(exc):
+            counts['error'] += 1
+            print(f"  [ERROR] {exc}", file=sys.stderr)
+
+        for root, dirs, files in os.walk(path, onerror=walk_error):
             # Sort dirs in-place so os.walk visits sub-folders alphabetically
             dirs.sort()
             for fname in sorted(files):
                 if not fname.lower().endswith('.json'):
                     continue
                 filepath = os.path.join(root, fname)
+                if Path(filepath).is_symlink():
+                    _log_only(f"[SKIPPED] {filepath}: symbolic link")
+                    continue
                 result = process_file(filepath, dry_run=dry_run)
                 counts['total'] += 1
                 counts[result] += 1
@@ -3549,9 +3595,11 @@ def process_path(path, dry_run=False):
             f"{counts['error']} error(s)."
         )
 
+        return counts['error']
+
     else:
         print(f"[ERROR] Path not found: {path}", file=sys.stderr)
-        sys.exit(1)
+        return 1
 
 
 ITEM_TYPES = {
@@ -5362,100 +5410,6 @@ def convert_comestible(obj: dict[str, Any], counts: collections.Counter[str]) ->
         counts["comestible_type_defaults"] += 1
 
 
-def normalize_optional_mod_item_groups(
-    data: Any, path: Path, counts: collections.Counter[str]
-) -> None:
-    """Keep optional-mod item-group files loadable without importing dependencies.
-
-    Arcana ships compatibility item groups for Cata++ and Magiclysm, but its
-    modinfo does not require either dependency.  H still parses those files
-    when Arcana is enabled, so retain the group definitions while removing
-    unavailable cross-mod entries.  Keep authored ``copy-from`` and
-    ``extend`` relationships intact; flattening them silently duplicates
-    inherited data and makes later H updates impossible to apply cleanly.
-    """
-    normalized_path = path.as_posix().lower()
-    entries = data if isinstance(data, list) else [data]
-    if normalized_path.endswith("/arcana/mod_interactions/cata++/item_groups_modcompat.json"):
-        unavailable = {
-            "megamap",
-            "stim",
-            "boots_stealth",
-            "acs_74_stealth_cloak_on",
-            "goggles_nv_clairvoyance",
-            "blood_m",
-            "blood_p",
-        }
-        for entry in entries:
-            if not isinstance(entry, dict) or entry.get("type") not in {"ITEM_GROUP", "item_group"}:
-                continue
-            items = entry.get("items")
-            if isinstance(items, list):
-                kept = [
-                    item for item in items
-                    if not (isinstance(item, dict) and item.get("item") in unavailable)
-                ]
-                if kept != items:
-                    entry["items"] = kept
-                    counts["optional_group_entries"] += len(items) - len(kept)
-    elif normalized_path.endswith("/arcana/mod_interactions/magiclysm/item_groups_modcompat.json"):
-        unavailable_items = {
-            "wizard_beginner",
-            "wizard_advanced",
-            "priest_beginner",
-            "priest_advanced",
-            "techno_fundamentals",
-        }
-        unavailable_groups = {"dragon_books", "spellbook_loot_0", "spellbook_loot_1"}
-        for entry in entries:
-            if not isinstance(entry, dict) or entry.get("type") not in {"ITEM_GROUP", "item_group"}:
-                continue
-            # Filter only the authored lists.  Never delete copy-from or
-            # flatten an extend block: those relationships are part of the
-            # mod's intended inheritance and should remain visible to H.
-            for list_key in ("items", "extend"):
-                container = entry.get(list_key)
-                if list_key == "extend" and isinstance(container, dict):
-                    container = container.get("items")
-                if not isinstance(container, list):
-                    continue
-                kept = [
-                    item for item in container
-                    if not (
-                        isinstance(item, dict)
-                        and (
-                            item.get("item") in unavailable_items
-                            or item.get("group") in unavailable_groups
-                        )
-                    )
-                ]
-                if kept != container:
-                    if list_key == "items":
-                        entry["items"] = kept
-                    else:
-                        entry["extend"]["items"] = kept
-                    counts["optional_group_entries"] += len(container) - len(kept)
-
-
-def clean_fantasy_blacklist_refs(
-    data: Any, path: Path, valid_ids: set[str], counts: collections.Counter[str]
-) -> None:
-    """Drop stale blacklist IDs that H would otherwise report as errors."""
-    if "/fantasy/" not in path.as_posix().lower():
-        return
-    entries = data if isinstance(data, list) else [data]
-    for entry in entries:
-        if not isinstance(entry, dict) or entry.get("type") != "ITEM_BLACKLIST":
-            continue
-        items = entry.get("items")
-        if not isinstance(items, list):
-            continue
-        kept = [item for item in items if not isinstance(item, str) or item in valid_ids]
-        if kept != items:
-            entry["items"] = kept
-            counts["fantasy_blacklist_entries"] += len(items) - len(kept)
-
-
 def remove_core_snippet_duplicates(
     value: Any, core_snippet_ids: set[str], counts: collections.Counter[str]
 ) -> None:
@@ -7023,8 +6977,10 @@ def load_json(path: Path) -> Any:
 def iter_json(paths: Iterable[Path]) -> Iterable[Path]:
     seen: set[Path] = set()
     for path in paths:
-        candidates = [path] if path.is_file() else sorted(path.rglob("*.json"))
+        candidates = [path] if path.is_file() else sorted(path.rglob("*"))
         for candidate in candidates:
+            if not candidate.is_file() or candidate.suffix.lower() != ".json" or candidate.is_symlink():
+                continue
             resolved = candidate.resolve()
             if resolved not in seen:
                 seen.add(resolved)
@@ -7061,13 +7017,20 @@ def normalize_copy_from_order(value: Any) -> None:
 
 
 def write_json(path: Path, data: Any, formatter: Path | None) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    if formatter and formatter.exists():
-        # CDDA's formatter returns 1 when it changed a file and 0 when the
-        # file was already formatted, so both are successful outcomes here.
-        result = subprocess.run([str(formatter), str(path)], check=False)
-        if result.returncode not in (0, 1):
-            raise subprocess.CalledProcessError(result.returncode, result.args)
+    original = path.read_bytes()
+    output = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    _replace_validated(path, output, original, formatter)
+
+
+def _report_h_result(path, data, formatter, dry_run):
+    if not dry_run:
+        try:
+            write_json(path, data, formatter)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            _log_only(f"[H-RELEASE ERROR] {path}: {exc}")
+            raise
+    status = "WOULD UPDATE" if dry_run else "UPDATED"
+    _log_only(f"[H-RELEASE {status}] {path}")
 
 
 def general_pass(
@@ -7384,8 +7347,6 @@ def general_pass(
         if isinstance(data, dict) and data.get("type") == "MOD_INFO":
             data = [data]
             totals["modinfo_wrapped"] += 1
-        normalize_optional_mod_item_groups(data, path, totals)
-        clean_fantasy_blacklist_refs(data, path, set(h_index), totals)
         if isinstance(data, list):
             original_length = len(data)
             data, removed = dedupe(data)
@@ -7539,8 +7500,7 @@ def general_pass(
         order_changed = json.dumps(data, ensure_ascii=False, separators=(",", ":")) != before_ordered
         if canonical(data) != before or order_changed:
             totals["files_changed"] += 1
-            if not dry_run:
-                write_json(path, data, formatter)
+            _report_h_result(path, data, formatter, dry_run)
     return totals
 
 
@@ -7671,8 +7631,7 @@ def tool_pocket_pass(files: list[Path], h_files: list[Path], dry_run: bool, form
     for path, data in file_data.items():
         if canonical(data) != before_by_file[path]:
             totals["files_changed"] += 1
-            if not dry_run:
-                write_json(path, data, formatter)
+            _report_h_result(path, data, formatter, dry_run)
     return totals
 
 def nested_special_attack_pass(
@@ -8021,8 +7980,9 @@ def dedupe_cross_file_definitions(
     for path in files:
         try:
             file_data[path] = load_json(path)
-        except (OSError, UnicodeError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             totals["errors"] += 1
+            _log_only(f"[H-RELEASE ERROR] {path}: {exc}")
 
     owners: dict[tuple[Path, tuple[str, str]], tuple[Path, list[Any], dict[str, Any], int]] = {}
     removed_entries: set[int] = set()
@@ -8068,9 +8028,10 @@ def dedupe_cross_file_definitions(
             # Only rewrite files whose parsed content changed.
             original = load_json(path)
             if canonical(file_data[path]) != canonical(original):
-                write_json(path, file_data[path], formatter)
+                _report_h_result(path, file_data[path], formatter, dry_run)
         elif canonical(file_data[path]) != canonical(load_json(path)):
             totals["dry_run_files_changed"] += 1
+            _report_h_result(path, file_data[path], formatter, dry_run)
     return totals
 
 
@@ -8102,8 +8063,9 @@ def dedupe_inline_factory_entries(
     for path in files:
         try:
             file_data[path] = load_json(path)
-        except (OSError, UnicodeError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             totals["errors"] += 1
+            _log_only(f"[H-RELEASE ERROR] {path}: {exc}")
     registry: dict[tuple[Path, str], tuple[list[Any], dict[str, Any]]] = {}
 
     def visit(value: Any, pack: Path) -> None:
@@ -8144,9 +8106,8 @@ def dedupe_inline_factory_entries(
     for path, data in file_data.items():
         original = load_json(path)
         if canonical(data) != canonical(original):
-            if not dry_run:
-                write_json(path, data, formatter)
-            else:
+            _report_h_result(path, data, formatter, dry_run)
+            if dry_run:
                 totals["dry_run_files_changed"] += 1
     return totals
 
@@ -8188,6 +8149,78 @@ def run_h_release_pass(paths, h_data_root, dry_run=False, formatter=None, prune_
 # CLI entry-point
 # ---------------------------------------------------------------------------
 
+# Kept inline so each updater can still be run on its own.
+class _LogTee:
+    def __init__(self, console, log):
+        self.console = console
+        self.log = log
+
+    def write(self, text):
+        self.log.write(text)
+        return self.console.write(text)
+
+    def flush(self):
+        self.log.flush()
+        self.console.flush()
+
+
+def _log_only(message):
+    if isinstance(sys.stdout, _LogTee):
+        print(message, file=sys.stdout.log)
+
+
+def _add_log_options(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--log", type=Path, metavar="FILE.log",
+                       help="write to this new log instead of the default timestamped log")
+    group.add_argument("--no-log", action="store_true",
+                       help="do not create a log (write nothing during a dry run)")
+
+
+def _run_logged(args, run):
+    if args.no_log:
+        return run()
+
+    try:
+        if args.log is not None:
+            path = args.log.absolute()
+            if path.suffix.lower() != ".log":
+                raise ValueError("--log needs a .log filename")
+            # Exclusive creation protects existing files and refuses symlinks.
+            log = path.open("x", encoding="utf-8", errors="backslashreplace", buffering=1)
+        else:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            log = tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", errors="backslashreplace", buffering=1,
+                prefix=f"{Path(__file__).stem}-{stamp}-", suffix=".log",
+                dir=Path.cwd(), delete=False,
+            )
+            path = Path(log.name)
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] Could not create run log: {exc}", file=sys.stderr)
+        return 1
+
+    with log:
+        print(f"Log: {path}")
+        print(f"Started: {datetime.now().astimezone().isoformat(timespec='seconds')}", file=log)
+        print(f"Mode: {'DRY RUN (no JSON or backups written)' if args.dry_run else 'UPDATE'}", file=log)
+        print(f"Working directory: {Path.cwd()}", file=log)
+        for target in args.paths:
+            print(f"Target: {target}", file=log)
+        with redirect_stdout(_LogTee(sys.stdout, log)), redirect_stderr(_LogTee(sys.stderr, log)):
+            try:
+                code = run()
+            except SystemExit as exc:
+                print(f"Exit code: {exc.code}", file=log)
+                raise
+            except BaseException:
+                traceback.print_exc(file=log)
+                raise
+            else:
+                print(f"Exit code: {code}", file=log)
+                return code
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=(
@@ -8206,7 +8239,7 @@ def main():
     parser.add_argument(
         '--dry-run',
         action='store_true',
-        help='Preview which files would be changed without writing anything.',
+        help='Preview changes without writing JSON (the run log is still written).',
     )
     parser.add_argument(
         '--h-data-root',
@@ -8232,17 +8265,39 @@ def main():
             'mode. By default copy-from entries are preserved or repaired.'
         ),
     )
+    _add_log_options(parser)
     args = parser.parse_args()
+    return _run_logged(args, lambda: _run(args, parser))
 
+
+def _run(args, parser):
     if args.prune_core_copies and not args.h_data_root:
         parser.error('--prune-core-copies requires --h-data-root')
     if args.formatter and not args.h_data_root:
         parser.error('--formatter requires --h-data-root')
 
+    for raw in args.paths:
+        target = Path(raw)
+        if target.is_symlink() or not (target.is_dir() or
+                (target.is_file() and target.suffix.lower() == ".json")):
+            parser.error(f"not a regular JSON file or directory: {raw}")
+    if args.h_data_root:
+        ref = Path(args.h_data_root).resolve()
+        if not ref.is_dir() or not any(iter_json([ref])):
+            parser.error(f"no JSON files found below H data root: {ref}")
+        for raw in args.paths:
+            target = Path(raw).resolve()
+            if target == ref or ref in target.parents or target in ref.parents:
+                parser.error(f"target and H reference tree overlap: {target}")
+    if args.formatter:
+        formatter = Path(args.formatter).resolve()
+        if not formatter.is_file() or not os.access(formatter, os.X_OK):
+            parser.error(f"formatter is not an executable file: {formatter}")
+        args.formatter = str(formatter)
+
     mode = "DRY-RUN" if args.dry_run else "UPDATE"
     print(f"=== CDDA Legacy JSON Updater [{mode}] ===")
-    for path in args.paths:
-        process_path(path, dry_run=args.dry_run)
+    errors = sum(process_path(path, dry_run=args.dry_run) for path in args.paths)
     if args.h_data_root:
         try:
             h_summary = run_h_release_pass(
@@ -8252,13 +8307,14 @@ def main():
                 formatter=args.formatter,
                 prune_core_copies=args.prune_core_copies,
             )
-        except (OSError, RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             print(f"[H-RELEASE ERROR] {exc}", file=sys.stderr)
             return 1
         print("\n[H-RELEASE] Embedded compatibility pass summary:")
         print(json.dumps(h_summary, indent=2, sort_keys=True))
+        errors += sum(section.get("errors", 0) for section in h_summary.values())
     print("Done.")
-    return 0
+    return int(bool(errors))
 
 
 if __name__ == '__main__':
