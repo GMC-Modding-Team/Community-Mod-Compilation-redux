@@ -6,6 +6,8 @@
 
 **Merged pull requests:**
 
+- \[Goats\_tools\] mod tileset [\#292](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/292) ([TheGoatGod](https://github.com/TheGoatGod))
+- \[Gods\_guns\] tileset update [\#291](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/291) ([TheGoatGod](https://github.com/TheGoatGod))
 - \[Primitive\_survival\] Primitive surivival tileset update [\#287](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/287) ([TheGoatGod](https://github.com/TheGoatGod))
 
 ## [v0.3.1-herbert](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/tree/v0.3.1-herbert) (2026-11-18)
