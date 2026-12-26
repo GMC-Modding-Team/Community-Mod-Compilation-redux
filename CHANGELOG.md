@@ -6,6 +6,7 @@
 
 **Merged pull requests:**
 
+- \[hanger and shelf\] tilesets [\#294](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/294) ([TheGoatGod](https://github.com/TheGoatGod))
 - \[goats hanger and shelf\] add tilesets [\#293](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/293) ([TheGoatGod](https://github.com/TheGoatGod))
 - \[Goats\_tools\] mod tileset [\#292](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/292) ([TheGoatGod](https://github.com/TheGoatGod))
 - \[Gods\_guns\] tileset update [\#291](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/291) ([TheGoatGod](https://github.com/TheGoatGod))
