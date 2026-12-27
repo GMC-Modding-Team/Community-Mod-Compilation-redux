@@ -1,0 +1,53 @@
+[
+  {
+    "id": "goat_butter",
+    "type": "COMESTIBLE",
+    "copy-from": "butter",
+    "name": { "str_sp": "goat butter" },
+    "description": "Pale, lightly salted butter made from goat milk.  Use it for cooking or spread it on bread.",
+    "color": "white",
+    "looks_like": "butter",
+    "extend": { "flags": [ "NUTRIENT_OVERRIDE" ] }
+  },
+  {
+    "id": "goat_yogurt",
+    "type": "COMESTIBLE",
+    "copy-from": "yoghurt",
+    "name": { "str_sp": "goat yogurt" },
+    "description": "Plain, tangy yogurt fermented from goat milk.  Save a little to start another batch.",
+    "color": "white",
+    "fun": 5,
+    "looks_like": "yoghurt"
+  },
+  {
+    "id": "goat_yogurt_fermenting",
+    "type": "COMESTIBLE",
+    "copy-from": "fermenting_yogurt",
+    "name": { "str_sp": "fermenting goat yogurt" },
+    "description": "Goat milk inoculated with yogurt culture.  Activate it after eight hours to finish the fermentation.",
+    "use_action": {
+      "type": "delayed_transform",
+      "target": "goat_yogurt",
+      "transform_age": 28800,
+      "moves": 50,
+      "msg": "The goat milk has finished fermenting into tangy yogurt.",
+      "not_ready_msg": "The goat yogurt is still fermenting."
+    }
+  },
+  {
+    "id": "goat_milk_powder",
+    "type": "COMESTIBLE",
+    "copy-from": "milk_powder",
+    "name": { "str_sp": "powdered goat milk" },
+    "description": "Dehydrated goat milk for long-term storage.  Mix a portion with clean water to make reconstituted goat milk.",
+    "looks_like": "milk_powder"
+  },
+  {
+    "id": "goat_milk_reconstituted",
+    "type": "COMESTIBLE",
+    "copy-from": "milk_reconstituted",
+    "name": { "str_sp": "reconstituted goat milk" },
+    "description": "Goat milk made by mixing powdered goat milk with clean water.  It spoils rapidly once mixed.",
+    "looks_like": "milk"
+  }
+]
