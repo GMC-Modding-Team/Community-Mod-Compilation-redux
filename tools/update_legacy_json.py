@@ -28,14 +28,17 @@ Transformations applied
   8.  "looks-like"              -> "looks_like"
   9.  "material": "x"           -> "material": [ "x" ]
   10. "type": "CONTAINER"       -> "type": "GENERIC"
-  11. "volume": N               -> "volume": "N*250 ml"  (0 -> "1 ml")
-  12. "weight": N               -> "weight": "N g"
+  11. Direct item volume -> legacy units * 250 ml, or whole L (0 -> 1 ml for H)
+  12. Direct item weight -> g, or whole kg (legacy numbers are grams)
   13. "effect": "target_attack" -> "effect": "attack"
   14. "mod-type": "SUPPLEMENTAL"-> "category": "SUPPLEMENTAL"
   15. "author": "x"             -> "authors": [ "x" ]
   16. "note":                   -> "//"
-  17. direct "price": N          -> cent, USD, or kUSD (largest exact unit)
-  18. direct "price_postapoc": N -> cent, USD, or kUSD (largest exact unit)
+  17. Item "price": N           -> cent, USD, or kUSD (largest exact unit)
+  18. Item "price_postapoc": N  -> cent, USD, or kUSD (largest exact unit)
+      Integral fields, relative quantities, proportional multipliers and nested
+      metadata stay unchanged. Fractions of cents, grams or millilitres that
+      cannot be converted losslessly are reported, not rounded.
   19. "min_melee": N            -> skill_requirements entry  (merged with min_unarmed)
   20. "min_unarmed": N          -> skill_requirements entry  (merged with min_melee)
   21. "bashing": N, "cutting": M-> "melee_damage": { "bash": N, "cut": M }
@@ -1657,67 +1660,135 @@ def _restore_activity_noise_volume(content, originals):
         content = content.replace(f'\x00ANV{idx}\x00', original)
     return content
 
+_UNIT_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_MONEY = re.compile(rf"\s*({_UNIT_NUMBER})\s*(cent|cents|USD|dollar|dollars|kUSD)?\s*", re.I)
+_ITEM_PRICE_FIELDS = {"price", "price_postapoc"}
+_ITEM_WEIGHT_FIELDS = {"weight"}
+_ITEM_VOLUME_FIELDS = {"volume"}
+_ITEM_UNIT_FIELDS = _ITEM_PRICE_FIELDS | _ITEM_WEIGHT_FIELDS | _ITEM_VOLUME_FIELDS
+
+
+def _exact_scaled_integer(value, scale, field):
+    """Scale without rounding (including decimal and exponent notation)."""
+    amount = Decimal(str(value))
+    if not amount.is_finite():
+        raise ValueError(f"{field}: non-finite quantity ({value})")
+    numerator, denominator = amount.as_integer_ratio()
+    result, remainder = divmod(numerator * scale, denominator)
+    if remainder:
+        raise ValueError(f"{field}: fractional units cannot be converted losslessly ({value})")
+    return result
+
+
 def _price_string(value):
-    """Render cents as money, using USD or kUSD for exact whole units."""
+    """Bare numbers are cents; normalize only single-unit money expressions."""
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
-        match = re.fullmatch(
-            r'\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(cent|USD)?\s*',
-            value,
-            re.IGNORECASE,
-        )
+        match = _MONEY.fullmatch(value)
         if not match:
-            # Preserve authored kUSD and mixed-unit strings with their units.
-            return value
-        if (match.group(2) or '').lower() == 'usd':
-            dollars = Decimal(match.group(1))
-            if dollars != 0 and dollars % 1000 == 0:
-                return f"{int(dollars / 1000)} kUSD"
-            return value
-        value = match.group(1)
-    elif not isinstance(value, (int, float)):
+            return value  # Preserve authored mixed-unit expressions.
+        scale = {"usd": 100, "dollar": 100, "dollars": 100, "kusd": 100000}
+        cents = _exact_scaled_integer(match[1], scale.get((match[2] or "cent").lower(), 1), "price")
+    elif isinstance(value, (int, float, Decimal)):
+        cents = _exact_scaled_integer(value, 1, "price")
+    else:
         return value
-    # Retain the existing truncation of legacy fractional cents.
-    cents = int(Decimal(str(value)))
-    if cents != 0 and cents % 100000 == 0:
+    if cents and cents % 100000 == 0:
         return f"{cents // 100000} kUSD"
-    if cents != 0 and cents % 100 == 0:
+    if cents and cents % 100 == 0:
         return f"{cents // 100} USD"
     return f"{cents} cent"
 
 
-def fix_price(content):
+def _item_unit_string(key, value):
+    if key in _ITEM_PRICE_FIELDS:
+        return _price_string(value)
+    legacy_numeric = isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+    if isinstance(value, str):
+        units = "g|kg" if key in _ITEM_WEIGHT_FIELDS else "ml|L"
+        match = re.fullmatch(rf"\s*({_UNIT_NUMBER})\s*({units})\s*", value, re.I)
+        if not match:
+            return value  # Preserve other authored units, including existing mg.
+        scale = 1000 if match[2].lower() in {"kg", "l"} else 1
+        number = match[1]
+    elif legacy_numeric:
+        scale = 1 if key in _ITEM_WEIGHT_FIELDS else 250
+        number = value
+    else:
+        return value
+    amount = _exact_scaled_integer(number, scale, key)
+    if key in _ITEM_WEIGHT_FIELDS:
+        if amount and amount % 1000 == 0:
+            return f"{amount // 1000} kg"
+        return f"{amount} g"
+    # Retain the H updater's existing direct legacy-volume zero safeguard.
+    if legacy_numeric and amount == 0:
+        amount = 1
+    if amount and amount % 1000 == 0:
+        return f"{amount // 1000} L"
+    return f"{amount} ml"
+
+
+def _object_member_spans(text, start, decoder):
+    """Yield direct JSON object members and exact value spans, without rewriting layout."""
+    pos = start + 1
+    while True:
+        while text[pos].isspace():
+            pos += 1
+        if text[pos] == "}":
+            return
+        key, pos = decoder.raw_decode(text, pos)
+        while text[pos].isspace():
+            pos += 1
+        pos += 1  # colon
+        while text[pos].isspace():
+            pos += 1
+        value_start = pos
+        value, pos = decoder.raw_decode(text, pos)
+        yield key, value, value_start, pos
+        while text[pos].isspace():
+            pos += 1
+        if text[pos] == "}":
+            return
+        pos += 1  # comma
+
+
+def fix_item_units(content, fields=_ITEM_UNIT_FIELDS):
+    """Convert only direct item price, price_postapoc, weight and volume fields.
+
+    Match parsed member spans rather than arbitrary occurrences of "weight",
+    "volume" or "price". Comments, layout and unrelated nested values stay intact.
+    Use exact Decimal parsing for fractional and exponential JSON numbers.
     """
-    Normalize direct item prices to cent, USD, or whole-thousand kUSD strings.
+    clean = _strip_json_comments(content)
+    decoder = json.JSONDecoder(parse_float=Decimal)
+    replacements = []
 
-    Structured pricing multipliers (``price_rules`` and ``proportional``)
-    remain numeric.  Keep those nested structures masked while converting only
-    direct numeric fields and ``"N cent"`` or ``"N USD"`` strings.  Mixed-unit
-    authored strings such as ``"1 USD 50 cent"`` are left alone.
-    """
-    content, prop_originals = _mask_proportional(content)
-    content, relative_originals = _mask_relative_price_weight(content)
-    content, price_rules_originals = _mask_price_rules_prices(content)
+    def collect(start, identity):
+        for key, value, lo, hi in _object_member_spans(clean, start, decoder):
+            if key in fields:
+                try:
+                    normalized = _item_unit_string(key, value)
+                except ValueError as exc:
+                    raise ValueError(f"{identity}: {key}: {exc}") from exc
+                if normalized != value:
+                    replacements.append((lo, hi, json.dumps(normalized)))
 
-    pattern = re.compile(
-        r'(?P<prefix>"(?:price|price_postapoc)"\s*:\s*)'
-        r'(?:'
-        r'(?P<number>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)'
-        r'|"(?P<money>[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s+(?:cent|USD))"'
-        r')(?=\s*[,}])',
-        re.IGNORECASE,
-    )
+    for start, end in _split_top_level_objects(clean):
+        obj = decoder.decode(clean[start:end])
+        if obj.get("type") not in ITEM_TYPES | {"CONTAINER"} or obj.get("obsolete") is True:
+            continue
+        collect(start, obj.get("id", obj.get("abstract", "<unnamed item>")))
 
-    def normalize(match):
-        value = match.group("number") or match.group("money")
-        return f'{match.group("prefix")}{json.dumps(_price_string(value))}'
-
-    content = pattern.sub(normalize, content)
-    content = _restore_price_rules_prices(content, price_rules_originals)
-    content = _restore_relative_price_weight(content, relative_originals)
-    content = _restore_proportional(content, prop_originals)
+    for lo, hi, replacement in sorted(replacements, reverse=True):
+        content = content[:lo] + replacement + content[hi:]
     return content
+
+
+def fix_price(content):
+    """Standalone exact item-price normalization."""
+    return fix_item_units(content, _ITEM_PRICE_FIELDS)
 
 
 def fix_skill_requirements(content):
@@ -3041,7 +3112,6 @@ TRANSFORMS = [
     fix_mod_type,
     fix_author,
     fix_note,
-    fix_price,
     fix_skill_requirements,
     fix_melee_damage,
     fix_resist,
@@ -3062,6 +3132,12 @@ TRANSFORMS = [
 # ---------------------------------------------------------------------------
 # Per-type pipeline variants
 # ---------------------------------------------------------------------------
+
+# Item units are converted once by the type-aware pre-pass, never by broad regexes.
+_TRANSFORMS_ITEM = [
+    t for t in TRANSFORMS
+    if t not in (fix_weight, fix_volume, fix_folded_volume, fix_integral_volume)
+]
 
 # mapgen: leave weight untouched
 _TRANSFORMS_MAPGEN = [
@@ -3289,7 +3365,7 @@ def update_json_content(content):
     "gun_data" objects: string "ammo" entries are left untouched.
     "monsters" arrays: nested numeric "weight" entries are left untouched.
     "mapgen" arrays: nested numeric "weight" entries are left untouched.
-    "relative" objects: numeric "price"/"price_postapoc"/"weight" are untouched.
+    Item integral fields and relative quantities are left untouched.
     "variants" arrays: nested numeric "weight" entries are left untouched.
     "phases" arrays: nested numeric "weight" entries are left untouched.
     "price_rules" arrays: numeric "price"/"price_postapoc" are untouched.
@@ -3309,7 +3385,12 @@ def update_json_content(content):
     all types : nothing inside a "proportional": { ... } block is touched.
     """
     # ------------------------------------------------------------------
-    # Step 1: mask every "proportional": { ... } block so that none of
+    # Step 1: migrate only exact direct item units before other transforms.
+    content = fix_item_units(content)
+    unmasked = _strip_json_comments(content)
+    direct_types = [json.loads(unmasked[start:end]).get("type")
+                    for start, end in _split_top_level_objects(unmasked)]
+    # Mask every "proportional": { ... } block so that none of
     # the regex transforms can accidentally modify values inside them.
     # ------------------------------------------------------------------
     content, prop_originals = _mask_proportional(content)
@@ -3340,7 +3421,7 @@ def update_json_content(content):
     # Step 2: split into individual top-level objects and apply the
     # correct per-type pipeline to each one.
     # ------------------------------------------------------------------
-    spans = list(_split_top_level_objects(content))
+    spans = list(_split_top_level_objects(_strip_json_comments(content)))
     if not spans:
         # File is not a JSON array of objects (e.g. a bare object or
         # non-standard structure) — fall back to the full pipeline.
@@ -3349,7 +3430,7 @@ def update_json_content(content):
     else:
         result = []
         prev_end = 0
-        for start, end in spans:
+        for object_index, (start, end) in enumerate(spans):
             # Preserve whitespace / punctuation between objects verbatim.
             result.append(content[prev_end:start])
             chunk = content[start:end]
@@ -3359,7 +3440,10 @@ def update_json_content(content):
                 result.append(chunk)
                 prev_end = end
                 continue
-            if re.search(r'"type"\s*:\s*"mapgen"', chunk):
+            direct_type = direct_types[object_index] if object_index < len(direct_types) else None
+            if direct_type in ITEM_TYPES | {"CONTAINER"}:
+                pipeline = _TRANSFORMS_ITEM
+            elif re.search(r'"type"\s*:\s*"mapgen"', chunk):
                 pipeline = _TRANSFORMS_MAPGEN
             elif re.search(r'"type"\s*:\s*"speech"', chunk):
                 pipeline = _TRANSFORMS_SPEECH
@@ -3524,7 +3608,11 @@ def process_file(filepath, dry_run=False):
         print(f"  [ERROR] Invalid JSON in {filepath}: {input_error}", file=sys.stderr)
         return 'error'
 
-    updated = update_json_content(original)
+    try:
+        updated = update_json_content(original)
+    except ValueError as exc:
+        print(f"  [ERROR] Refusing lossy conversion in {filepath}: {exc}", file=sys.stderr)
+        return "error"
 
     if updated == original:
         _log_only(f"[UNCHANGED] {filepath}")
@@ -4279,7 +4367,17 @@ def normalize_h_quantity_strings(value: Any, counts: collections.Counter[str], k
     energy_keys = {"energy"}
 
     if isinstance(value, dict):
+        direct_item = key is None and value.get("type") in ITEM_TYPES | {"CONTAINER"}
         for child_key, child in list(value.items()):
+            # Do not undo the direct item formatter or convert excluded fields.
+            if direct_item and child_key in {"relative", "proportional", "integral_weight", "integral_volume"}:
+                continue
+            if direct_item and child_key in _ITEM_WEIGHT_FIELDS | _ITEM_VOLUME_FIELDS:
+                replacement = _item_unit_string(child_key, child)
+                if replacement != child:
+                    value[child_key] = replacement
+                    counts["quantity_unit_normalization"] += 1
+                continue
             if isinstance(child, str) and child_key in mass_keys | volume_keys | energy_keys:
                 match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*(mg|g|kg|ml|l|kj)\s*", child, re.I)
                 if match:
@@ -8298,6 +8396,9 @@ def _run(args, parser):
     mode = "DRY-RUN" if args.dry_run else "UPDATE"
     print(f"=== CDDA Legacy JSON Updater [{mode}] ===")
     errors = sum(process_path(path, dry_run=args.dry_run) for path in args.paths)
+    if args.h_data_root and errors:
+        print("[H-RELEASE] Skipping compatibility pass because legacy conversion reported errors.", file=sys.stderr)
+        return 1
     if args.h_data_root:
         try:
             h_summary = run_h_release_pass(
