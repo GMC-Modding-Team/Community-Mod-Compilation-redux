@@ -40,5 +40,8 @@ Welcome to TheGoatGod's Mod Compilation. Currently contains 351 mods, not includ
  - [x] add goats mods to the installer
     
 ## 0.3.2
-- [ ]
+- [x] fix in game errors
+- [x] add tileset/gfx to my mods
+- [x] make a launcher that auto updates so no new version is needed (new way to get my mods so you dont have to install it via a installer with h but still provided)
+- [x] move and fix working mods out of broken folder
  
