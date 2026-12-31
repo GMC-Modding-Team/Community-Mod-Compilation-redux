@@ -4,6 +4,14 @@
 
 [Full Changelog](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/compare/v0.3.1-herbert...HEAD)
 
+**Fixed bugs:**
+
+- \[GoatsMods\] primitive survival [\#289](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/issues/289)
+
+**Closed issues:**
+
+- \[Herbert\] exact duplicate recipes removal [\#290](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/issues/290)
+
 **Merged pull requests:**
 
 - Goats of the apocalypse update [\#297](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/297) ([TheGoatGod](https://github.com/TheGoatGod))
