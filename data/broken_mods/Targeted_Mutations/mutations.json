@@ -257,14 +257,7 @@
     "changes_to": [ "BIOLUM1" ],
     "types": [ "BIOLUM" ],
     "category": [ "ELFA", "INSECT", "FISH", "BIOLUM0", "BIOLUM1", "BIOLUM2" ],
-    "enchantments": [
-      {
-        "values": [
-          { "value": "LUMINATION", "add": { "arithmetic": [ { "u_val": "hunger" }, "/", { "const": 10 } ] } },
-          { "value": "LUMINATION", "add": { "arithmetic": [ { "u_val": "morale" } ] } }
-        ]
-      }
-    ],
+    "enchantments": [ "tamu_ench_biolum0_0" ],
     "//": "First enchantment increase lumnation the more you hunger (max hunger = 300, max lumination when you hunger = 30, ie 3 tile of light), second luminate the more you happy (1 tile of lumination for each +10 morale)"
   },
   {
@@ -357,7 +350,7 @@
     "description": "You're just generally quick!  You get a 10% bonus to action points.",
     "starting_trait": true,
     "category": [ "FISH", "BIRD", "INSECT", "TROGLOBITE", "CHIMERA", "RAPTOR", "MOUSE", "RABBIT", "QUICK" ],
-    "enchantments": [ { "condition": "ALWAYS", "values": [ { "value": "SPEED", "multiply": 0.1 } ] } ]
+    "enchantments": [ "tamu_ench_quick_0" ]
   },
   {
     "type": "mutation",
@@ -408,7 +401,7 @@
     "starting_trait": true,
     "cancels": [ "INSOMNIA" ],
     "category": [ "MOUSE", "INSECT", "GASTROPOD", "RABBIT", "EASYSLEEPER", "EASYSLEEPER2" ],
-    "enchantments": [ { "condition": "ALWAYS", "values": [ { "value": "SLEEPY", "add": 24 } ] } ]
+    "enchantments": [ "tamu_ench_easysleeper_0" ]
   },
   {
     "type": "mutation",
@@ -421,7 +414,7 @@
     "cancels": [ "INSOMNIA" ],
     "threshreq": [ "THRESH_MOUSE", "THRESH_RABBIT" ],
     "category": [ "MOUSE", "RABBIT", "EASYSLEEPER2" ],
-    "enchantments": [ { "condition": "ALWAYS", "values": [ { "value": "SLEEPY", "add": 40 } ] } ]
+    "enchantments": [ "tamu_ench_easysleeper2_0" ]
   },
   {
     "type": "mutation",
@@ -432,7 +425,7 @@
     "starting_trait": true,
     "types": [ "PAIN" ],
     "category": [ "MEDICAL", "TROGLOBITE", "PAINRESIST" ],
-    "enchantments": [ { "condition": "ALWAYS", "values": [ { "value": "PAIN", "multiply": -0.33 } ] } ]
+    "enchantments": [ "tamu_ench_painresist_0" ]
   },
   {
     "type": "mutation",
@@ -663,8 +656,9 @@
   },
   {
     "type": "mutation",
-    "id": "DISRESISTANCE",
-    "category": [ "DISRESISTANCE" ]
+    "id": "DISRESISTANT",
+    "copy-from": "DISRESISTANT",
+    "extend": { "category": [ "DISRESISTANCE" ] }
   },
   {
     "type": "mutation",
@@ -827,8 +821,9 @@
   },
   {
     "type": "mutation",
-    "id": "ROUGH_SKIN",
-    "category": [ "ROUGH_SKIN" ]
+    "id": "SKIN_ROUGH",
+    "copy-from": "SKIN_ROUGH",
+    "extend": { "category": [ "ROUGH_SKIN" ] }
   },
   {
     "type": "mutation",
@@ -1211,7 +1206,7 @@
     "movecost_modifier": 0.9,
     "attackcost_modifier": 0.9,
     "weight_capacity_modifier": 0.8,
-    "enchantments": [ { "condition": "ALWAYS", "values": [ { "value": "EXTRA_BASH", "multiply": 0.4 } ] } ]
+    "enchantments": [ "tamu_ench_light_bones_0" ]
   },
   {
     "type": "mutation",
@@ -1852,7 +1847,7 @@
     "visibility": 1,
     "ugliness": 1,
     "description": "Several ink glands have developed in your gill structure.  When active, they will spray defensive ink and blind an attacker in an emergency.",
-    "enchantments": [ { "condition": "ACTIVE", "hit_me_effect": [ { "id": "ink_gland_spray_primer", "once_in": 2, "hit_self": true } ] } ],
+    "enchantments": [ "tamu_ench_ink_glands_0" ],
     "prereqs": [ "GILLS_CEPH" ],
     "threshreq": [ "THRESH_CEPHALOPOD" ],
     "category": [ "CEPHALOPOD", "INK_GLANDS" ],
@@ -1889,8 +1884,9 @@
   },
   {
     "type": "mutation",
-    "id": "REDIOGENIC",
-    "category": [ "REDIOGENIC" ]
+    "id": "RADIOGENIC",
+    "copy-from": "RADIOGENIC",
+    "extend": { "category": [ "REDIOGENIC" ] }
   },
   {
     "type": "mutation",
@@ -2117,7 +2113,7 @@
     "prereqs2": [ "STOCKY_TROGLO" ],
     "threshreq": [ "THRESH_TROGLOBITE" ],
     "category": [ "TROGLOBITE", "PAINRESIST_TROGLO" ],
-    "enchantments": [ { "condition": "ALWAYS", "values": [ { "value": "PAIN", "multiply": -0.5 } ] } ]
+    "enchantments": [ "tamu_ench_painresist_troglo_0" ]
   },
   {
     "type": "mutation",
@@ -3311,7 +3307,7 @@
     "threshreq": [ "THRESH_MOUSE" ],
     "category": [ "MOUSE", "CRAFTY" ],
     "stealth_modifier": 40,
-    "enchantments": [ { "condition": "ALWAYS", "values": [ { "value": "SPEED", "multiply": 0.15 } ] } ],
+    "enchantments": [ "tamu_ench_crafty_0" ],
     "movecost_modifier": 0.75
   },
   {
@@ -3606,7 +3602,7 @@
     "movecost_modifier": 0.8,
     "attackcost_modifier": 0.8,
     "weight_capacity_modifier": 0.6,
-    "enchantments": [ { "condition": "ALWAYS", "values": [ { "value": "EXTRA_BASH", "multiply": 0.8 } ] } ]
+    "enchantments": [ "tamu_ench_hollow_bones_0" ]
   },
   {
     "type": "mutation",
@@ -3802,20 +3798,7 @@
         }
       ]
     ],
-    "enchantments": [
-      {
-        "condition": {
-          "and": [
-            { "u_has_move_mode": "crouch" },
-            { "not": "u_can_drop_weapon" },
-            {
-              "u_has_any_trait": [ "THRESH_BEAST", "THRESH_FELINE", "THRESH_LUPINE", "THRESH_URSINE", "THRESH_RAT", "THRESH_MOUSE", "THRESH_RABBIT" ]
-            }
-          ]
-        },
-        "values": [ { "value": "MOVE_COST", "multiply": -0.5 } ]
-      }
-    ]
+    "enchantments": [ "tamu_ench_paws_0" ]
   },
   {
     "type": "mutation",
@@ -3860,20 +3843,7 @@
         }
       ]
     ],
-    "enchantments": [
-      {
-        "condition": {
-          "and": [
-            { "u_has_move_mode": "crouch" },
-            { "not": "u_can_drop_weapon" },
-            {
-              "u_has_any_trait": [ "THRESH_BEAST", "THRESH_FELINE", "THRESH_LUPINE", "THRESH_URSINE", "THRESH_RAT", "THRESH_MOUSE", "THRESH_RABBIT" ]
-            }
-          ]
-        },
-        "values": [ { "value": "MOVE_COST", "multiply": -0.5 } ]
-      }
-    ]
+    "enchantments": [ "tamu_ench_paws_large_0" ]
   },
   {
     "type": "mutation",
@@ -3947,8 +3917,9 @@
   },
   {
     "type": "mutation",
-    "id": "RADIOACTIVE",
-    "category": [ "RADIOACTIVE" ]
+    "id": "RADIOACTIVE1",
+    "copy-from": "RADIOACTIVE1",
+    "extend": { "category": [ "RADIOACTIVE" ] }
   },
   {
     "type": "mutation",
@@ -4504,10 +4475,7 @@
     "points": 2,
     "description": "A network of jelly-filled electroreceptors, like that of a shark, have grown throughout your face and nose.  They are very sensitive to magnetic fields, allowing you to see robots and creatures charged with electricity through walls, but being shocked will seriously mess you up.",
     "category": [ "FISH", "ELECTRORECEPTORS" ],
-    "enchantments": [
-      { "condition": "ALWAYS", "values": [ { "value": "SIGHT_RANGE_ELECTRIC", "add": 1000 } ] },
-      { "condition": "ALWAYS", "values": [ { "value": "EXTRA_ELEC_PAIN", "add": 1 } ] }
-    ],
+    "enchantments": [ "tamu_ench_electroreceptors_0", "tamu_ench_electroreceptors_1" ],
     "mixed_effect": true
   },
   {
