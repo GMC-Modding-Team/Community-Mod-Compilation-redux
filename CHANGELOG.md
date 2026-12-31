@@ -6,6 +6,7 @@
 
 **Merged pull requests:**
 
+- Goats of the apocalypse update [\#297](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/297) ([TheGoatGod](https://github.com/TheGoatGod))
 - Add cereal mod tileset graphics [\#296](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/296) ([TheGoatGod](https://github.com/TheGoatGod))
 -  \[shopping trolley\] Add tileset assets [\#295](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/295) ([TheGoatGod](https://github.com/TheGoatGod))
 - \[hanger and shelf\] tilesets [\#294](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/294) ([TheGoatGod](https://github.com/TheGoatGod))
