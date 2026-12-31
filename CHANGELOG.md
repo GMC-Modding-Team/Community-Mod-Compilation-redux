@@ -7,6 +7,7 @@
 **Fixed bugs:**
 
 - \[GoatsMods\] primitive survival [\#289](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/issues/289)
+- \[H\] 0.3.2 update [\#288](https://github.com/GMC-Modding-Team/Community-Mod-Compilation-redux/pull/288) ([TheGoatGod](https://github.com/TheGoatGod))
 
 **Closed issues:**
 
