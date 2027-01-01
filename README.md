@@ -1,4 +1,4 @@
-# TheGoatGod's Mod Compilation **[Version-0.3.1]**
+# TheGoatGod's Mod Compilation **[Version-0.3.2]**
 
 <!-- START doctoc generated TOC please keep comment here to allow auto update -->
 <!-- DON'T EDIT THIS SECTION, INSTEAD RE-RUN doctoc TO UPDATE -->
@@ -48,5 +48,5 @@ Welcome to TheGoatGod's Mod Compilation! Version 0.3.2 (Herbert) currently conta
 ## Road to I.1 0.3.3
 - [ ] update mods with i.1 code
 - [ ] add undead people tileset to launcher
-- [ ] add more mods to workshop and into unleash the mods
+- [ ] add more mods to workshop and into there respected folder
  
