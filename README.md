@@ -24,7 +24,7 @@
 
 
 # Description
-Welcome to TheGoatGod's Mod Compilation. Currently contains 351 mods, not including mainline mods, 26 maintained mods, 37 rebalance mods, 36 legacy mods, 44 NO Mods, and 208 Unleash the mods. It is currently, at 0.3.0, not entirely bug-free, but it is undergoing constant improvements, should soon be bug-free. Many changes are planned for the future, consolidating mods to reduce the amount of excess and cleaning up the code (even more!).
+Welcome to TheGoatGod's Mod Compilation! Version 0.3.2 (Herbert) currently contains 404 mods, excluding 46 mainline mods: 16 Goats Mods, 24 Maintained Mods, 35 Rebalanced Mods, 34 Legacy Mods, 49 NO Mods, and 246 Unleash the Mods. This release focuses on CDDA 0.H compatibility, bug fixes, and improved stability. Development is ongoing, reduce unnecessary content, clean up the code, and improve overall quality.
 
 # Road map
 
@@ -37,12 +37,12 @@ Welcome to TheGoatGod's Mod Compilation. Currently contains 351 mods, not includ
 - [x] Fix Rebalance mods
 
 ## 0.3.1
- - [x] add goats mods to the installer
+- [x] add goats mods to the installer
     
 ## 0.3.2
 - [x] fix in game errors
 - [x] add tileset/gfx to my mods
-- [x] make a launcher that auto updates so mods and sound packs get updated and there is a menu for the game may include other games in future related to cdda. like BN (new way to get my mods so you dont have to install it via a installer with h but still provided and create a way to down load single mods)
+- [x] Develop a standalone CDDA launcher with automatic update checks for mods and sound packs, individual mod downloads, and a dedicated game management menu. Future updates may introduce support for related games, such as Cataclysm: Bright Nights (BN). The launcher offers a new way to download and manage mods without requiring the full installer, which will remain available for the 0.H release.
 - [x] move and fix working mods out of broken folder
 
 ## Road to I.1 0.3.3
